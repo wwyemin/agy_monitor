@@ -4,10 +4,21 @@
 
 #include "bsp/esp_mosaico.h"
 #include "esp_check.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "gsp_board";
+
+#define CO5300_QSPI_CMD(cmd) ((int)((0x02U << 24) | (((uint32_t)(cmd) & 0xFFU) << 8)))
+#define CO5300_CMD_SLPIN 0x10U
+#define CO5300_CMD_SLPOUT 0x11U
+#define CO5300_SLEEP_DELAY_MS 120U
+
+static bool s_sleeping = false;
 
 static esp_err_t board_display_init(esp_display_present_target_config_t *out_target)
 {
@@ -80,5 +91,49 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
     ESP_RETURN_ON_ERROR(board_display_init(&config.display), TAG, "display initialization");
     ESP_RETURN_ON_ERROR(board_touch_init(&config.touch), TAG, "touch initialization");
     *out_config = config;
+    return ESP_OK;
+}
+
+esp_err_t app_display_set_brightness(uint8_t brightness_percent)
+{
+    if (brightness_percent > 100U) {
+        brightness_percent = 100U;
+    }
+    if (s_sleeping) {
+        return ESP_OK;
+    }
+    return bsp_display_brightness_set((int)brightness_percent);
+}
+
+esp_err_t app_display_set_sleep(bool sleep, uint8_t wake_brightness_percent)
+{
+    esp_lcd_panel_handle_t panel = bsp_display_get_panel();
+    esp_lcd_panel_io_handle_t io = bsp_display_get_panel_io();
+    ESP_RETURN_ON_FALSE(panel != NULL && io != NULL, ESP_ERR_INVALID_STATE, TAG,
+                        "panel/io missing");
+    if (sleep == s_sleeping) {
+        return ESP_OK;
+    }
+
+    if (sleep) {
+        (void)bsp_display_brightness_set(0);
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, false), TAG, "DISPOFF failed");
+        ESP_RETURN_ON_ERROR(
+            esp_lcd_panel_io_tx_param(io, CO5300_QSPI_CMD(CO5300_CMD_SLPIN), NULL, 0),
+            TAG, "SLPIN failed");
+        vTaskDelay(pdMS_TO_TICKS(CO5300_SLEEP_DELAY_MS));
+        s_sleeping = true;
+    } else {
+        ESP_RETURN_ON_ERROR(
+            esp_lcd_panel_io_tx_param(io, CO5300_QSPI_CMD(CO5300_CMD_SLPOUT), NULL, 0),
+            TAG, "SLPOUT failed");
+        vTaskDelay(pdMS_TO_TICKS(CO5300_SLEEP_DELAY_MS));
+        if (wake_brightness_percent > 100U) {
+            wake_brightness_percent = 100U;
+        }
+        (void)bsp_display_brightness_set((int)wake_brightness_percent);
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "DISPON failed");
+        s_sleeping = false;
+    }
     return ESP_OK;
 }

@@ -28,10 +28,13 @@ static const char *TAG = "agy_net";
 #define AGY_DISCOVER_PORT 18766U
 #define AGY_STARTUP_USB_GRACE_MS 12000ULL
 #define AGY_USB_ACTIVE_HOLD_MS 16000ULL
-#define AGY_WIFI_RECONNECT_MS 2000ULL
-#define AGY_WIFI_RETRY_MS 2500ULL
+#define AGY_WIFI_RECONNECT_MIN_MS 3000ULL
+#define AGY_WIFI_RECONNECT_MAX_MS 60000ULL
+#define AGY_WIFI_RETRY_MS 4000ULL
 #define AGY_DISCOVER_COOLDOWN_MS 10000ULL
 #define AGY_DEFAULT_INTERVAL_MS 10000ULL
+#define AGY_BATTERY_AWAKE_INTERVAL_MS 30000ULL
+#define AGY_BATTERY_ECO_INTERVAL_MS 60000ULL
 
 static struct {
     portMUX_TYPE lock;
@@ -39,11 +42,17 @@ static struct {
     TaskHandle_t task;
 
     bool wifi_started;
+    bool wifi_running;
+    bool wifi_sleeping;
     volatile bool wifi_got_ip;
     volatile bool wifi_disconnected;
     esp_netif_ip_info_t ip_info;
     bool has_ip_info;
     uint64_t last_reconnect_try_ms;
+    uint64_t reconnect_backoff_ms;
+
+    app_agy_net_pwr_mode_t desired_pwr_mode;
+    app_agy_net_pwr_mode_t applied_pwr_mode;
 
     uint64_t last_usb_activity_ms;
     uint64_t next_wifi_sync_ms;
@@ -65,6 +74,9 @@ static struct {
     char disc_buf[64];
 } s_net = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
+    .reconnect_backoff_ms = AGY_WIFI_RECONNECT_MIN_MS,
+    .desired_pwr_mode = APP_AGY_NET_PWR_NORMAL,
+    .applied_pwr_mode = APP_AGY_NET_PWR_NORMAL,
     .auto_interval_ms = AGY_DEFAULT_INTERVAL_MS,
 };
 
@@ -131,22 +143,63 @@ static void persist_host(const char *host)
     nvs_close(handle);
 }
 
+static void apply_wifi_ps_for_mode(app_agy_net_pwr_mode_t mode)
+{
+    if (!s_net.wifi_running || s_net.wifi_sleeping) {
+        return;
+    }
+    const wifi_ps_type_t ps =
+        (mode == APP_AGY_NET_PWR_USB_ACTIVE || mode == APP_AGY_NET_PWR_BATTERY_ECO)
+            ? WIFI_PS_MAX_MODEM
+            : WIFI_PS_MIN_MODEM;
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(ps));
+}
+
+static uint64_t next_backoff_ms(uint64_t current)
+{
+    if (current < 6000ULL) {
+        return 6000ULL;
+    }
+    if (current < 15000ULL) {
+        return 15000ULL;
+    }
+    if (current < 30000ULL) {
+        return 30000ULL;
+    }
+    return AGY_WIFI_RECONNECT_MAX_MS;
+}
+
+static uint64_t effective_interval_for_mode(app_agy_net_pwr_mode_t mode, uint64_t base_ms)
+{
+    uint64_t floor_ms = AGY_DEFAULT_INTERVAL_MS;
+    if (mode == APP_AGY_NET_PWR_BATTERY_AWAKE) {
+        floor_ms = AGY_BATTERY_AWAKE_INTERVAL_MS;
+    } else if (mode == APP_AGY_NET_PWR_BATTERY_ECO) {
+        floor_ms = AGY_BATTERY_ECO_INTERVAL_MS;
+    }
+    return (base_ms > floor_ms) ? base_ms : floor_ms;
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT) {
         if (id == WIFI_EVENT_STA_START) {
-            s_net.wifi_disconnected = false;
-            (void)esp_wifi_connect();
+            if (!s_net.wifi_sleeping) {
+                s_net.wifi_disconnected = false;
+                (void)esp_wifi_connect();
+            }
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
             const wifi_event_sta_disconnected_t *disc =
                 (const wifi_event_sta_disconnected_t *)data;
             s_net.wifi_got_ip = false;
             s_net.has_ip_info = false;
-            s_net.wifi_disconnected = true;
+            s_net.wifi_disconnected = !s_net.wifi_sleeping;
             s_net.last_reconnect_try_ms = uptime_ms();
-            ESP_LOGW(TAG, "Wi-Fi disconnected reason=%u",
-                     disc ? (unsigned)disc->reason : 0U);
+            if (!s_net.wifi_sleeping) {
+                ESP_LOGW(TAG, "Wi-Fi disconnected reason=%u",
+                         disc ? (unsigned)disc->reason : 0U);
+            }
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
@@ -154,6 +207,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_net.has_ip_info = true;
         s_net.wifi_got_ip = true;
         s_net.wifi_disconnected = false;
+        s_net.reconnect_backoff_ms = AGY_WIFI_RECONNECT_MIN_MS;
         s_net.next_wifi_sync_ms = 0;
         ESP_LOGI(TAG, "Wi-Fi ready ip=" IPSTR, IP2STR(&event->ip_info.ip));
         if (s_net.task != NULL) {
@@ -190,6 +244,9 @@ static bool discover_mac_host(void)
         return false;
     }
 
+    /* Temporarily disable modem sleep so broadcast UDP probe responses are never missed. */
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+
     const int broadcast = 1;
     (void)setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
     const struct timeval tv = {.tv_sec = 0, .tv_usec = 800000};
@@ -209,7 +266,8 @@ static bool discover_mac_host(void)
     }
 
     static const char k_probe[] = "AGY_DISCOVER";
-    for (int round = 0; round < 2; ++round) {
+    bool found = false;
+    for (int round = 0; round < 2 && !found; ++round) {
         for (size_t i = 0; i < target_count; ++i) {
             struct sockaddr_in dst = {0};
             dst.sin_family = AF_INET;
@@ -239,12 +297,12 @@ static bool discover_mac_host(void)
         snprintf(s_net.mac_host, sizeof(s_net.mac_host), "%s:%u", ip_str, port);
         persist_host(s_net.mac_host);
         ESP_LOGI(TAG, "Discovered Mac companion at %s", s_net.mac_host);
-        close(sock);
-        return true;
+        found = true;
     }
 
     close(sock);
-    return false;
+    apply_wifi_ps_for_mode(s_net.applied_pwr_mode);
+    return found;
 }
 
 static bool fetch_wifi_snapshot(bool manual_refresh)
@@ -301,35 +359,80 @@ static bool fetch_wifi_snapshot(bool manual_refresh)
     return ok;
 }
 
+static void handle_power_mode_transition(app_agy_net_pwr_mode_t desired)
+{
+    if (desired == s_net.applied_pwr_mode) {
+        return;
+    }
+
+    if (desired == APP_AGY_NET_PWR_SLEEP) {
+        if (s_net.wifi_running) {
+            s_net.wifi_sleeping = true;
+            s_net.wifi_got_ip = false;
+            s_net.has_ip_info = false;
+            s_net.wifi_disconnected = false;
+            (void)esp_wifi_disconnect();
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
+            s_net.wifi_running = false;
+            ESP_LOGI(TAG, "Wi-Fi radio stopped for screen-off power save");
+        }
+        s_net.applied_pwr_mode = desired;
+        return;
+    }
+
+    if (!s_net.wifi_running) {
+        s_net.wifi_sleeping = false;
+        s_net.wifi_disconnected = false;
+        s_net.reconnect_backoff_ms = AGY_WIFI_RECONNECT_MIN_MS;
+        s_net.next_wifi_sync_ms = 0;
+        if (esp_wifi_start() == ESP_OK) {
+            s_net.wifi_running = true;
+            apply_wifi_ps_for_mode(desired);
+            ESP_LOGI(TAG, "Wi-Fi radio restarted on wake (mode=%d)", (int)desired);
+        }
+    } else {
+        apply_wifi_ps_for_mode(desired);
+        if (effective_interval_for_mode(desired, s_net.auto_interval_ms) <
+            effective_interval_for_mode(s_net.applied_pwr_mode, s_net.auto_interval_ms)) {
+            s_net.next_wifi_sync_ms = 0;
+        }
+    }
+    s_net.applied_pwr_mode = desired;
+}
+
 static void wifi_sync_task(void *arg)
 {
     (void)arg;
     while (true) {
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        const TickType_t wait_ticks =
+            s_net.wifi_sleeping ? pdMS_TO_TICKS(5000) : pdMS_TO_TICKS(1000);
+        (void)ulTaskNotifyTake(pdTRUE, wait_ticks);
         const uint64_t now = uptime_ms();
 
         bool save_host = false;
+        app_agy_net_pwr_mode_t desired_mode = APP_AGY_NET_PWR_NORMAL;
         taskENTER_CRITICAL(&s_net.lock);
         if (s_net.pending_host_save && is_usable_mac_host(s_net.pending_mac_host)) {
             snprintf(s_net.mac_host, sizeof(s_net.mac_host), "%s", s_net.pending_mac_host);
             s_net.pending_host_save = false;
             save_host = true;
         }
+        desired_mode = s_net.desired_pwr_mode;
         taskEXIT_CRITICAL(&s_net.lock);
         if (save_host) {
             persist_host(s_net.mac_host);
         }
 
-        if (!s_net.wifi_got_ip) {
-            if (s_net.wifi_disconnected &&
-                (now - s_net.last_reconnect_try_ms >= AGY_WIFI_RECONNECT_MS)) {
-                s_net.last_reconnect_try_ms = now;
-                (void)esp_wifi_connect();
-            }
+        handle_power_mode_transition(desired_mode);
+        if (s_net.wifi_sleeping || !s_net.wifi_running) {
             continue;
         }
 
         if (is_usb_preferred(now)) {
+            if (s_net.applied_pwr_mode != APP_AGY_NET_PWR_USB_ACTIVE) {
+                apply_wifi_ps_for_mode(APP_AGY_NET_PWR_USB_ACTIVE);
+                s_net.applied_pwr_mode = APP_AGY_NET_PWR_USB_ACTIVE;
+            }
             s_net.consecutive_fails = 0;
             s_net.next_wifi_sync_ms = 0;
             taskENTER_CRITICAL(&s_net.lock);
@@ -338,14 +441,26 @@ static void wifi_sync_task(void *arg)
             continue;
         }
 
+        if (!s_net.wifi_got_ip) {
+            if (s_net.wifi_disconnected &&
+                (now - s_net.last_reconnect_try_ms >= s_net.reconnect_backoff_ms)) {
+                s_net.last_reconnect_try_ms = now;
+                s_net.reconnect_backoff_ms = next_backoff_ms(s_net.reconnect_backoff_ms);
+                (void)esp_wifi_connect();
+            }
+            continue;
+        }
+
         bool manual = false;
-        uint64_t interval_ms = AGY_DEFAULT_INTERVAL_MS;
+        uint64_t base_interval_ms = AGY_DEFAULT_INTERVAL_MS;
         taskENTER_CRITICAL(&s_net.lock);
         manual = s_net.refresh_pending;
         s_net.refresh_pending = false;
-        interval_ms = s_net.auto_interval_ms;
+        base_interval_ms = s_net.auto_interval_ms;
         taskEXIT_CRITICAL(&s_net.lock);
 
+        const uint64_t interval_ms =
+            effective_interval_for_mode(s_net.applied_pwr_mode, base_interval_ms);
         const bool due = (s_net.next_wifi_sync_ms == 0) || (now >= s_net.next_wifi_sync_ms);
         if (!manual && !due) {
             continue;
@@ -365,14 +480,17 @@ static void wifi_sync_task(void *arg)
                 ESP_LOGI(TAG, "Wi-Fi sync recovered host=%s", s_net.mac_host);
             }
             s_net.consecutive_fails = 0;
+            uint64_t next_base = base_interval_ms;
             if (s_net.snap_buf.auto_interval_sec >= 2) {
-                interval_ms = (uint64_t)s_net.snap_buf.auto_interval_sec * 1000ULL;
+                next_base = (uint64_t)s_net.snap_buf.auto_interval_sec * 1000ULL;
                 taskENTER_CRITICAL(&s_net.lock);
-                s_net.auto_interval_ms = interval_ms;
+                s_net.auto_interval_ms = next_base;
                 taskEXIT_CRITICAL(&s_net.lock);
             }
+            const uint64_t next_eff =
+                effective_interval_for_mode(s_net.applied_pwr_mode, next_base);
             const uint64_t done_ms = uptime_ms();
-            s_net.next_wifi_sync_ms = done_ms + interval_ms;
+            s_net.next_wifi_sync_ms = done_ms + next_eff;
             if (!is_usb_preferred(done_ms) && s_net.ui_ctrl != NULL) {
                 app_agy_ui_submit_sync(s_net.ui_ctrl, &s_net.snap_buf, APP_AGY_LINK_WIFI);
             }
@@ -424,7 +542,7 @@ esp_err_t app_agy_net_start(app_agy_ui_handle_t ui_ctrl)
     memcpy(cfg.sta.password, s_net.password, pwd_len);
     cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    cfg.sta.listen_interval = 1;
+    cfg.sta.listen_interval = 3;
     cfg.sta.threshold.authmode = (pwd_len > 0) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = false;
@@ -433,14 +551,15 @@ esp_err_t app_agy_net_start(app_agy_ui_handle_t ui_ctrl)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
-    /* Disable Wi-Fi modem sleep so low-latency LAN polls & UDP discovery never drop. */
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
     s_net.wifi_started = true;
+    s_net.wifi_running = true;
+    apply_wifi_ps_for_mode(s_net.desired_pwr_mode);
+    s_net.applied_pwr_mode = s_net.desired_pwr_mode;
 
     if (xTaskCreate(wifi_sync_task, "agy_wifi_sync", 6144, NULL, 4, &s_net.task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "Dual USB + Wi-Fi sync enabled (SSID=%s, saved_host=%s)",
+    ESP_LOGI(TAG, "Dual USB + Wi-Fi sync enabled with modem sleep (SSID=%s, saved_host=%s)",
              s_net.ssid, s_net.mac_host[0] ? s_net.mac_host : "auto-discover");
     return ESP_OK;
 }
@@ -465,6 +584,24 @@ void app_agy_net_request_refresh(void)
     }
     taskENTER_CRITICAL(&s_net.lock);
     s_net.refresh_pending = true;
+    s_net.reconnect_backoff_ms = AGY_WIFI_RECONNECT_MIN_MS;
     taskEXIT_CRITICAL(&s_net.lock);
     xTaskNotifyGive(s_net.task);
+}
+
+void app_agy_net_set_power_mode(app_agy_net_pwr_mode_t mode)
+{
+    taskENTER_CRITICAL(&s_net.lock);
+    const bool changed = (s_net.desired_pwr_mode != mode);
+    s_net.desired_pwr_mode = mode;
+    taskEXIT_CRITICAL(&s_net.lock);
+
+    if (changed && s_net.wifi_started && s_net.task != NULL) {
+        xTaskNotifyGive(s_net.task);
+    }
+}
+
+bool app_agy_net_is_usb_active(void)
+{
+    return is_usb_preferred(uptime_ms());
 }

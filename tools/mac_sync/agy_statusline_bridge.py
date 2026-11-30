@@ -66,6 +66,27 @@ def _format_duration_compact(seconds: Any) -> str:
     return f"重置 {max(1, minutes)}m"
 
 
+def _format_countdown_compact(seconds: Any, remaining_pct: int | None = None) -> str:
+    if seconds is None or isinstance(seconds, bool):
+        return ""
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        if remaining_pct is not None and remaining_pct >= 99:
+            return "已重置"
+        return "即将重置"
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{max(1, minutes)}m"
+
+
 def _normalize_state(raw_state: str) -> str:
     upper = raw_state.strip().upper()
     if not upper:
@@ -93,7 +114,9 @@ def _shorten_tier(tier: str) -> str:
     return tier[:16]
 
 
-def _extract_quota(payload: dict[str, Any], model_name: str = "") -> tuple[int, str, str, str]:
+def _extract_quota(
+    payload: dict[str, Any], model_name: str = ""
+) -> tuple[int, str, str, str, str, int]:
     quota = _as_dict(payload.get("quota"))
     rate_limit = _as_dict(payload.get("rate_limit"))
     rolling_5h = _as_dict(quota.get("rolling_5h"))
@@ -125,12 +148,19 @@ def _extract_quota(payload: dict[str, Any], model_name: str = "") -> tuple[int, 
                 if isinstance(weekly_frac, (int, float)) and not isinstance(weekly_frac, bool)
                 else None
             )
+            w_reset_raw = pool_weekly.get("reset_in_seconds")
+            if isinstance(w_reset_raw, (int, float)) and not isinstance(w_reset_raw, bool):
+                weekly_reset_sec = max(0, int(float(w_reset_raw)))
+                weekly_reset_str = _format_countdown_compact(w_reset_raw, weekly_pct) or "--"
+            else:
+                weekly_reset_sec = -1
+                weekly_reset_str = "--"
             health = "额度告急" if pct <= 15 else ("额度偏低" if pct <= 35 else "额度正常")
             if weekly_pct is not None:
                 sub = f"{short_tier + ' · ' if short_tier else ''}周余 {weekly_pct}%"
             else:
                 sub = f"{short_tier + ' · ' if short_tier else ''}{health}"
-            return pct, pool_label, reset_str, sub
+            return pct, pool_label, reset_str, sub, weekly_reset_str, weekly_reset_sec
 
     pct = _clamp_pct(
         quota.get("remaining_percent")
@@ -170,6 +200,24 @@ def _extract_quota(payload: dict[str, Any], model_name: str = "") -> tuple[int, 
                 window_label = "周周期"
                 reset_str = _format_duration_compact(weekly.get("reset_in_seconds"))
 
+    w_pct = _clamp_pct(weekly.get("remaining_percent") or weekly.get("remaining_pct"))
+    if w_pct is None:
+        w_frac = weekly.get("remaining_fraction")
+        if isinstance(w_frac, (int, float)) and not isinstance(w_frac, bool):
+            w_pct = _clamp_pct(w_frac * 100.0 if w_frac <= 1.0 else w_frac)
+        elif weekly.get("used_percent") is not None:
+            w_used = _clamp_pct(weekly.get("used_percent"))
+            if w_used is not None:
+                w_pct = max(0, 100 - w_used)
+
+    w_reset_raw = weekly.get("reset_in_seconds")
+    if isinstance(w_reset_raw, (int, float)) and not isinstance(w_reset_raw, bool):
+        weekly_reset_sec = max(0, int(float(w_reset_raw)))
+        weekly_reset_str = _format_countdown_compact(w_reset_raw, w_pct) or "--"
+    else:
+        weekly_reset_sec = -1
+        weekly_reset_str = _first_non_empty(weekly.get("reset_label")) or "--"
+
     win_override = _first_non_empty(
         quota.get("window"),
         quota.get("window_label"),
@@ -197,7 +245,7 @@ def _extract_quota(payload: dict[str, Any], model_name: str = "") -> tuple[int, 
         window_label = "状态已连接"
         reset_str = reset_str or "暂未获取"
         sub = f"{short_tier} · 等待配额" if short_tier else "等待配额"
-        return -1, window_label, reset_str, sub
+        return -1, window_label, reset_str, sub, weekly_reset_str, weekly_reset_sec
 
     if pct <= 15:
         health = "额度告急"
@@ -212,7 +260,7 @@ def _extract_quota(payload: dict[str, Any], model_name: str = "") -> tuple[int, 
         sub = f"{tier} · {health}"
     else:
         sub = health
-    return pct, window_label, reset_str or "周期正常", sub
+    return pct, window_label, reset_str or "周期正常", sub, weekly_reset_str, weekly_reset_sec
 
 
 def normalize_statusline_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -262,7 +310,9 @@ def normalize_statusline_payload(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         ws_label = _first_non_empty(payload.get("conversation_title"), "Antigravity CLI")
 
-    quota_pct, quota_window, quota_reset, quota_sub = _extract_quota(payload, model_name)
+    quota_pct, quota_window, quota_reset, quota_sub, quota_weekly_reset, quota_weekly_reset_sec = (
+        _extract_quota(payload, model_name)
+    )
 
     bg_tasks = payload.get("background_tasks_count")
     active_sessions = (
@@ -276,6 +326,8 @@ def normalize_statusline_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "quota_window": quota_window,
         "quota_reset": quota_reset,
         "quota_sub": quota_sub,
+        "quota_weekly_reset": quota_weekly_reset or "--",
+        "quota_weekly_reset_sec": quota_weekly_reset_sec,
         "ctx_pct": ctx_pct if ctx_pct is not None else -1,
         "active_sessions": active_sessions,
         "workspace": ws_label,
@@ -300,8 +352,17 @@ def _preserve_recent_quota(
             and 0.0 <= (now_epoch - prev_ts) <= max_age_sec
         ):
             merged = dict(normalized)
-            for key in ("quota_pct", "quota_window", "quota_reset", "quota_sub"):
-                merged[key] = prev_norm[key]
+            for key in (
+                "quota_pct",
+                "quota_window",
+                "quota_reset",
+                "quota_sub",
+                "quota_weekly_reset",
+                "quota_weekly_reset_sec",
+                "quota_weekly_reset_ts",
+            ):
+                if key in prev_norm:
+                    merged[key] = prev_norm[key]
             return merged
     except Exception:
         pass
@@ -316,7 +377,10 @@ def write_status_cache(
 ) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     ts = time.time() if now_epoch is None else now_epoch
-    merged_norm = _preserve_recent_quota(normalized, cache_path, ts)
+    merged_norm = dict(_preserve_recent_quota(normalized, cache_path, ts))
+    w_sec = merged_norm.get("quota_weekly_reset_sec", -1)
+    if isinstance(w_sec, (int, float)) and not isinstance(w_sec, bool) and int(w_sec) > 0:
+        merged_norm.setdefault("quota_weekly_reset_ts", int(ts + int(w_sec)))
     record = {
         "updated_at": ts,
         "normalized": merged_norm,

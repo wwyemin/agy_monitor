@@ -3,10 +3,12 @@
 #include <string.h>
 
 #include "app_agy_net.h"
+#include "app_agy_power.h"
 #include "app_agy_proto.h"
 #include "app_agy_ui.h"
 #include "app_display.h"
 #include "bsp/esp_mosaico.h"
+#include "esp_attr.h"
 #include "esp_iris.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -80,10 +82,40 @@ static void on_ui_refresh_requested(void *ctx)
     app_agy_net_request_refresh();
 }
 
+static void on_ui_brightness_changed(uint8_t brightness_pct, bool commit, void *ctx)
+{
+    (void)ctx;
+    app_agy_power_set_brightness(brightness_pct, commit);
+}
+
+static void on_ui_power_mode_changed(app_agy_pwr_mode_t mode, void *ctx)
+{
+    (void)ctx;
+    app_agy_power_set_mode(mode);
+}
+
+static void on_ui_sleep_requested(void *ctx)
+{
+    (void)ctx;
+    app_agy_power_request_sleep();
+}
+
+static void on_ui_user_activity(void *ctx)
+{
+    (void)ctx;
+    app_agy_power_notify_activity();
+}
+
 static uint64_t on_get_uptime_ms(void *ctx)
 {
     (void)ctx;
     return (uint64_t)(esp_timer_get_time() / 1000LL);
+}
+
+static void IRAM_ATTR on_touch_wake_isr(void *ctx)
+{
+    (void)ctx;
+    app_agy_power_notify_touch_from_isr();
 }
 
 static esp_err_t rpc_sync_handler(const esp_iris_rpc_request_t *request,
@@ -109,6 +141,7 @@ static esp_err_t rpc_sync_handler(const esp_iris_rpc_request_t *request,
         (const char *)request->payload, request->payload_size, &s_app.rpc_scratch);
     if (parsed) {
         app_agy_net_notify_usb_activity(s_app.rpc_scratch.mac_host);
+        app_agy_power_notify_usb_activity();
         if (s_app.ui_ctrl != NULL) {
             app_agy_ui_submit_sync(s_app.ui_ctrl, &s_app.rpc_scratch, APP_AGY_LINK_USB);
         }
@@ -145,6 +178,7 @@ static esp_err_t rpc_poll_handler(const esp_iris_rpc_request_t *request,
     }
 
     app_agy_net_notify_usb_activity(NULL);
+    app_agy_power_notify_usb_activity();
 
     uint32_t refresh_seq = 0;
     bool syncing = false;
@@ -163,8 +197,35 @@ static void on_ai_button_click(void *button_handle, void *user_data)
 {
     (void)button_handle;
     (void)user_data;
+    if (app_agy_power_is_sleeping() || app_agy_power_is_dimmed()) {
+        app_agy_power_notify_activity();
+        return;
+    }
+    app_agy_power_notify_activity();
     if (s_app.ui_ctrl != NULL) {
         app_agy_ui_trigger_refresh(s_app.ui_ctrl);
+    }
+}
+
+static void on_ai_button_double_click(void *button_handle, void *user_data)
+{
+    (void)button_handle;
+    (void)user_data;
+    if (app_agy_power_is_sleeping()) {
+        app_agy_power_notify_activity();
+        return;
+    }
+    app_agy_power_cycle_brightness();
+    on_ui_vibrate(25U, NULL);
+}
+
+static void on_ai_button_long_press(void *button_handle, void *user_data)
+{
+    (void)button_handle;
+    (void)user_data;
+    if (!app_agy_power_is_sleeping()) {
+        on_ui_vibrate(40U, NULL);
+        app_agy_power_request_sleep();
     }
 }
 
@@ -175,6 +236,10 @@ static void init_buttons(void)
     if (err == ESP_OK && count > 0 && s_app.buttons[BSP_BUTTON_AI] != NULL) {
         (void)iot_button_register_cb(s_app.buttons[BSP_BUTTON_AI], BUTTON_SINGLE_CLICK, NULL,
                                      on_ai_button_click, NULL);
+        (void)iot_button_register_cb(s_app.buttons[BSP_BUTTON_AI], BUTTON_DOUBLE_CLICK, NULL,
+                                     on_ai_button_double_click, NULL);
+        (void)iot_button_register_cb(s_app.buttons[BSP_BUTTON_AI], BUTTON_LONG_PRESS_START, NULL,
+                                     on_ai_button_long_press, NULL);
     } else {
         ESP_LOGW(TAG, "AI button unavailable (%s); touch refresh remains active",
                  esp_err_to_name(err));
@@ -185,6 +250,7 @@ void app_main(void)
 {
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());
     init_nvs();
+    ESP_ERROR_CHECK_WITHOUT_ABORT(app_agy_power_init());
     s_app.rpc_lock = xSemaphoreCreateMutex();
 
     /* Register custom RPC endpoints before starting ESP-Iris/OTA support. */
@@ -213,6 +279,9 @@ void app_main(void)
         return;
     }
 
+    (void)app_display_set_brightness(app_agy_power_get_initial_brightness());
+    display_cfg.touch_wake_from_isr = on_touch_wake_isr;
+
     ESP_ERROR_CHECK_WITHOUT_ABORT(iris_screen_mirror_init());
     if (esp_gsp_esp_lcd_start(&ui_cfg, &display_cfg, &s_app.ui) == ESP_OK) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(iris_screen_mirror_attach(s_app.ui));
@@ -220,6 +289,10 @@ void app_main(void)
         const app_agy_ui_callbacks_t cbs = {
             .on_vibrate = on_ui_vibrate,
             .on_refresh_requested = on_ui_refresh_requested,
+            .on_brightness_changed = on_ui_brightness_changed,
+            .on_power_mode_changed = on_ui_power_mode_changed,
+            .on_sleep_requested = on_ui_sleep_requested,
+            .on_user_activity = on_ui_user_activity,
             .get_uptime_ms = on_get_uptime_ms,
             .user_ctx = NULL,
         };
@@ -231,6 +304,9 @@ void app_main(void)
 
     init_buttons();
     ESP_ERROR_CHECK_WITHOUT_ABORT(app_agy_net_start(s_app.ui_ctrl));
-    ESP_LOGI(TAG, "agy_monitor ready (RPC service 0x%04x + Wi-Fi failover)",
+    if (s_app.ui != NULL && s_app.ui_ctrl != NULL) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(app_agy_power_start(s_app.ui, s_app.ui_ctrl));
+    }
+    ESP_LOGI(TAG, "agy_monitor ready (RPC service 0x%04x + Wi-Fi failover + power mgmt)",
              (unsigned)APP_AGY_RPC_SERVICE_ID);
 }

@@ -93,9 +93,22 @@ def read_statusline_cache(status_file: Path) -> tuple[dict[str, Any] | None, flo
         data = json.loads(status_file.read_text(encoding="utf-8"))
         updated_at = float(data.get("updated_at", 0.0))
         raw = data.get("raw")
-        if isinstance(raw, dict) and raw:
-            return agy_statusline_bridge.normalize_statusline_payload(raw), updated_at
         norm = data.get("normalized")
+        if isinstance(raw, dict) and raw:
+            result = agy_statusline_bridge.normalize_statusline_payload(raw)
+            if result.get("quota_pct", -1) < 0 and isinstance(norm, dict) and norm.get("quota_pct", -1) >= 0:
+                for key in (
+                    "quota_pct",
+                    "quota_window",
+                    "quota_reset",
+                    "quota_sub",
+                    "quota_weekly_reset",
+                    "quota_weekly_reset_sec",
+                    "quota_weekly_reset_ts",
+                ):
+                    if key in norm:
+                        result[key] = norm[key]
+            return result, updated_at
         if isinstance(norm, dict):
             return norm, updated_at
     except Exception:
@@ -184,13 +197,17 @@ def probe_agy_models(timeout_sec: float = 4.0) -> list[str]:
 def build_demo_snapshot(
     auto_interval: int, ack_seq: int, mac_host: str = ""
 ) -> dict[str, Any]:
+    now_sec = int(time.time())
+    weekly_rem = 5 * 86400 + 18 * 3600 + 20 * 60
     snap: dict[str, Any] = {
-        "ts": int(time.time()),
+        "ts": now_sec,
         "tz": local_tz_offset_seconds(),
         "q_pct": 78,
         "q_win": "5H 周期",
         "q_rst": "重置 3h 12m",
-        "q_sub": "Pro · 额度正常",
+        "q_sub": "Pro · 周余 91%",
+        "q_w_rst": "5d 18h 20m",
+        "w_rst_ts": now_sec + weekly_rem,
         "model": "Gemini 4 Neon (High)",
         "state": "RUNNING",
         "ctx": 34,
@@ -228,6 +245,20 @@ def collect_snapshot(
         if conv is not None:
             sessions = conv["running_count"] if conv["running_count"] > 0 else conv["total_count"]
 
+        w_rst_ts = 0
+        q_w_rst = str(norm.get("quota_weekly_reset") or "--")
+        raw_w_sec = norm.get("quota_weekly_reset_sec")
+        raw_w_ts = norm.get("quota_weekly_reset_ts")
+        if isinstance(raw_w_sec, int) and not isinstance(raw_w_sec, bool) and raw_w_sec > 0:
+            base_ts = updated_at if updated_at > 0 else now
+            w_rst_ts = int(base_ts + raw_w_sec)
+        elif isinstance(raw_w_ts, int) and not isinstance(raw_w_ts, bool) and raw_w_ts > 0:
+            w_rst_ts = int(raw_w_ts)
+
+        if w_rst_ts > 0:
+            rem_sec = max(0, w_rst_ts - int(now))
+            q_w_rst = agy_statusline_bridge._format_countdown_compact(rem_sec) or "--"
+
         snap: dict[str, Any] = {
             "ts": int(now),
             "tz": local_tz_offset_seconds(),
@@ -235,6 +266,7 @@ def collect_snapshot(
             "q_win": str(norm.get("quota_window") or "--"),
             "q_rst": str(norm.get("quota_reset") or "--"),
             "q_sub": quota_sub or "状态已同步",
+            "q_w_rst": q_w_rst,
             "model": str(norm.get("model") or "Antigravity"),
             "state": state,
             "ctx": int(norm.get("ctx_pct", -1)),
@@ -243,6 +275,8 @@ def collect_snapshot(
             "auto": auto_interval,
             "ack": ack_seq,
         }
+        if w_rst_ts > 0:
+            snap["w_rst_ts"] = w_rst_ts
         if mac_host:
             snap["host"] = mac_host
         return snap
@@ -266,6 +300,7 @@ def collect_snapshot(
         "q_win": "等待配额",
         "q_rst": "请运行脚本",
         "q_sub": f"模型可用 ({len(models)})" if models else "连接状态未知",
+        "q_w_rst": "--",
         "model": model_str,
         "state": state_str,
         "ctx": -1,

@@ -21,6 +21,7 @@ void app_agy_snapshot_init(app_agy_snapshot_t *snap)
     snprintf(snap->quota_window, sizeof(snap->quota_window), "%s", "--");
     snprintf(snap->quota_reset, sizeof(snap->quota_reset), "%s", "--");
     snprintf(snap->quota_sub, sizeof(snap->quota_sub), "%s", "连接 USB 后自动同步");
+    snprintf(snap->quota_weekly_reset, sizeof(snap->quota_weekly_reset), "%s", "--");
     snprintf(snap->workspace, sizeof(snap->workspace), "%s", "请运行 Mac 伴侣脚本");
 }
 
@@ -291,6 +292,23 @@ bool app_agy_proto_parse_sync(const char *json, size_t len, app_agy_snapshot_t *
                 app_agy_snapshot_init(out);
                 return false;
             }
+        } else if (strcmp(key, "q_w_rst") == 0) {
+            if (*p == '"') {
+                if (!parse_json_string(&p, end, out->quota_weekly_reset, sizeof(out->quota_weekly_reset))) {
+                    app_agy_snapshot_init(out);
+                    return false;
+                }
+            } else if (!skip_json_value(&p, end)) {
+                app_agy_snapshot_init(out);
+                return false;
+            }
+        } else if (strcmp(key, "w_rst_ts") == 0) {
+            int64_t v = 0;
+            if (!parse_json_int64(&p, end, &v)) {
+                app_agy_snapshot_init(out);
+                return false;
+            }
+            out->weekly_reset_epoch = (v > 0) ? v : 0;
         } else if (strcmp(key, "model") == 0) {
             if (*p == '"') {
                 if (!parse_json_string(&p, end, out->model, sizeof(out->model))) {
@@ -429,5 +447,47 @@ void app_agy_format_clock(int64_t epoch_sec, int32_t tz_offset_sec,
         const unsigned day = doy - (153U * mp + 2U) / 5U + 1U;
         const unsigned month = mp + (mp < 10U ? 3U : (unsigned)-9);
         snprintf(date_md_wday, 16, "%02u-%02u %s", month, day, k_weekdays[wday]);
+    }
+}
+
+void app_agy_format_clock_hm(int64_t epoch_sec, int32_t tz_offset_sec, char time_hhmm[8])
+{
+    if (!time_hhmm) {
+        return;
+    }
+    if (epoch_sec <= 0) {
+        snprintf(time_hhmm, 8, "%s", "--:--");
+        return;
+    }
+
+    const int64_t local_sec = epoch_sec + (int64_t)tz_offset_sec;
+    const int64_t days = floor_div(local_sec, 86400LL);
+    int64_t rem = local_sec - days * 86400LL;
+    const unsigned hour = (unsigned)(rem / 3600LL);
+    rem %= 3600LL;
+    const unsigned minute = (unsigned)(rem / 60LL);
+    snprintf(time_hhmm, 8, "%02u:%02u", hour, minute);
+}
+
+void app_agy_format_countdown(int64_t remaining_sec, char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return;
+    }
+    if (remaining_sec <= 0) {
+        snprintf(out, cap, "%s", "即将重置");
+        return;
+    }
+
+    const int64_t days = remaining_sec / 86400LL;
+    const int64_t hours = (remaining_sec % 86400LL) / 3600LL;
+    const int64_t mins = (remaining_sec % 3600LL) / 60LL;
+
+    if (days > 0) {
+        snprintf(out, cap, "%lldd %lldh %lldm", (long long)days, (long long)hours, (long long)mins);
+    } else if (hours > 0) {
+        snprintf(out, cap, "%lldh %lldm", (long long)hours, (long long)mins);
+    } else {
+        snprintf(out, cap, "%lldm", (long long)(mins > 0 ? mins : 1));
     }
 }

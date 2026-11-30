@@ -102,6 +102,8 @@ class TestStatuslineBridge(unittest.TestCase):
         self.assertEqual(norm_gem["quota_window"], "5H 周期")
         self.assertEqual(norm_gem["quota_reset"], "重置 3h 55m")
         self.assertEqual(norm_gem["quota_sub"], "Pro · 周余 91%")
+        self.assertEqual(norm_gem["quota_weekly_reset"], "6d 22h 55m")
+        self.assertEqual(norm_gem["quota_weekly_reset_sec"], 600945)
         self.assertEqual(norm_gem["ctx_pct"], 30)
         self.assertEqual(norm_gem["state"], "RUNNING")
 
@@ -112,6 +114,19 @@ class TestStatuslineBridge(unittest.TestCase):
         self.assertEqual(norm_3p["quota_window"], "3P 5H 周期")
         self.assertEqual(norm_3p["quota_reset"], "已重置")
         self.assertEqual(norm_3p["quota_sub"], "Pro · 周余 98%")
+        self.assertEqual(norm_3p["quota_weekly_reset"], "5m")
+        self.assertEqual(norm_3p["quota_weekly_reset_sec"], 300)
+
+        raw_reset = {
+            "model": "Gemini 4 Neon (High)",
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+                "gemini-weekly": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+            },
+        }
+        norm_reset = agy_statusline_bridge.normalize_statusline_payload(raw_reset)
+        self.assertEqual(norm_reset["quota_weekly_reset"], "已重置")
+        self.assertEqual(norm_reset["quota_weekly_reset_sec"], 0)
 
     def test_detect_lan_ip_rejects_vpn_tun(self) -> None:
         self.assertFalse(agy_mosaico_sync._is_usable_lan_ip("198.18.0.1"))
@@ -125,14 +140,56 @@ class TestStatuslineBridge(unittest.TestCase):
             {"model": "Orchestrator (Neon)"},
             {
                 "model": "Orchestrator (Neon)",
-                "quota": {"gemini-5h": {"remaining_fraction": 0.65, "reset_in_seconds": 3600}, "gemini-weekly": {"remaining_fraction": 0.9}},
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": 0.65, "reset_in_seconds": 3600},
+                    "gemini-weekly": {"remaining_fraction": 0.9, "reset_in_seconds": 600945},
+                },
                 "plan_tier": "Google AI Pro",
+            },
+            {
+                "model": "Orchestrator (Neon)",
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+                    "gemini-weekly": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+                },
             },
         ):
             norm = agy_statusline_bridge.normalize_statusline_payload(payload)
-            for key in ("quota_window", "quota_reset", "quota_sub"):
+            for key in ("quota_window", "quota_reset", "quota_sub", "quota_weekly_reset"):
                 missing = [ch for ch in norm[key] if ch not in charset]
                 self.assertEqual(missing, [], f"missing glyphs in {key}: {missing}")
+
+        ui_strings = (
+            "周余量重置倒计时",
+            "亮度与功耗管理",
+            "屏幕亮度",
+            "功耗模式",
+            "智能省电",
+            "极致续航",
+            "常亮性能",
+            "立即息屏省电（轻触或按AI键唤醒）",
+            "电池自动降亮与息屏",
+            "低电自动降亮与快息屏",
+            "保持常亮（低电除外）",
+            "USB充电",
+            "USB供电",
+            "电池供电",
+            "供电检测中",
+            "供电正常",
+            "电量",
+            "约",
+            "分钟",
+            "关闭",
+            "暗",
+            "中",
+            "省电",
+            "续航",
+            "已降亮",
+            "低电省电",
+        )
+        for text in ui_strings:
+            missing = [ch for ch in text if ch not in charset]
+            self.assertEqual(missing, [], f"missing glyphs in UI string {text!r}: {missing}")
 
     def test_transient_init_preserves_recent_quota(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +202,8 @@ class TestStatuslineBridge(unittest.TestCase):
                     "quota_window": "5H 周期",
                     "quota_reset": "重置 3h 55m",
                     "quota_sub": "Pro · 周余 91%",
+                    "quota_weekly_reset": "6d 22h 55m",
+                    "quota_weekly_reset_sec": 600945,
                     "ctx_pct": 30,
                     "active_sessions": -1,
                     "workspace": "ESP-MOSAICO",
@@ -161,6 +220,8 @@ class TestStatuslineBridge(unittest.TestCase):
                     "quota_window": "状态已连接",
                     "quota_reset": "暂未获取",
                     "quota_sub": "等待配额",
+                    "quota_weekly_reset": "--",
+                    "quota_weekly_reset_sec": -1,
                     "ctx_pct": -1,
                     "active_sessions": -1,
                     "workspace": "ESP-MOSAICO",
@@ -172,6 +233,8 @@ class TestStatuslineBridge(unittest.TestCase):
             saved = json.loads(cache.read_text(encoding="utf-8"))
             self.assertEqual(saved["normalized"]["quota_pct"], 65)
             self.assertEqual(saved["normalized"]["quota_sub"], "Pro · 周余 91%")
+            self.assertEqual(saved["normalized"]["quota_weekly_reset"], "6d 22h 55m")
+            self.assertEqual(saved["normalized"]["quota_weekly_reset_ts"], 1000 + 600945)
             self.assertEqual(saved["normalized"]["state"], "INIT")
 
 
@@ -184,6 +247,8 @@ class TestMosaicoSync(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["q_pct"], 78)
+        self.assertEqual(payload["q_w_rst"], "5d 18h 20m")
+        self.assertGreater(payload["w_rst_ts"], payload["ts"])
         self.assertEqual(payload["model"], "Gemini 4 Neon (High)")
         self.assertEqual(payload["host"], "192.168.1.50:18765")
         self.assertLess(len(buf.getvalue().encode("utf-8")), 512)
@@ -198,6 +263,8 @@ class TestMosaicoSync(unittest.TestCase):
                     "quota_window": "5H 周期",
                     "quota_reset": "重置 2h 0m",
                     "quota_sub": "Pro · 额度正常",
+                    "quota_weekly_reset": "4d 10h 15m",
+                    "quota_weekly_reset_sec": 4 * 86400 + 10 * 3600 + 15 * 60,
                     "ctx_pct": 42,
                     "active_sessions": 1,
                     "workspace": "repo · feat",
@@ -214,6 +281,8 @@ class TestMosaicoSync(unittest.TestCase):
             snap = json.loads(buf2.getvalue())
             self.assertEqual(snap["model"], "Claude Sonnet 5.5")
             self.assertEqual(snap["q_pct"], 64)
+            self.assertIn("q_w_rst", snap)
+            self.assertGreater(snap["w_rst_ts"], snap["ts"])
             self.assertEqual(snap["state"], "THINKING")
             self.assertNotIn("host", snap)
 

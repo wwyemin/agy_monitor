@@ -25,6 +25,7 @@ typedef enum {
 
 typedef struct {
     int64_t epoch_sec;
+    int64_t weekly_reset_epoch;
     int32_t tz_offset_sec;
     int32_t quota_pct;
     int32_t ctx_pct;
@@ -34,6 +35,7 @@ typedef struct {
     char quota_window[28];
     char quota_reset[32];
     char quota_sub[40];
+    char quota_weekly_reset[32];
     char model[48];
     char state[16];
     char workspace[48];
@@ -59,6 +61,12 @@ int app_agy_proto_format_ack(char *out, size_t cap, uint32_t refresh_seq, bool s
  */
 void app_agy_format_clock(int64_t epoch_sec, int32_t tz_offset_sec,
                           char time_hhmmss[10], char date_md_wday[16]);
+
+/** Format compact local clock ("HH:MM") for low-power idle rendering without 1Hz seconds. */
+void app_agy_format_clock_hm(int64_t epoch_sec, int32_t tz_offset_sec, char time_hhmm[8]);
+
+/** Format remaining countdown seconds into compact human-readable text (e.g., "6d 22h 55m"). */
+void app_agy_format_countdown(int64_t remaining_sec, char *out, size_t cap);
 
 #ifdef __cplusplus
 }
